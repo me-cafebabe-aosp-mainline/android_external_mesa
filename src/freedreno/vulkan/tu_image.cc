@@ -305,7 +305,8 @@ tu_image_view_init(struct tu_device *device,
 bool
 tiling_possible(VkFormat format)
 {
-   if (format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
+   if (tu_is_p010_format(format) ||
+       format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
        format == VK_FORMAT_G8B8G8R8_422_UNORM ||
        format == VK_FORMAT_B8G8R8G8_422_UNORM)
       return false;
@@ -344,7 +345,7 @@ ubwc_possible(struct tu_device *device,
    /* no UBWC with compressed formats, E5B9G9R9, S8_UINT
     * (S8_UINT because separate stencil doesn't have UBWC-enable bit)
     */
-   if (vk_format_is_compressed(format) ||
+   if (vk_format_is_compressed(format) || tu_is_p010_format(format) ||
        format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
        format == VK_FORMAT_S8_UINT)
       return false;
@@ -694,6 +695,8 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
     */
    bool force_ubwc = false;
    if (modifier == DRM_FORMAT_MOD_QCOM_COMPRESSED) {
+      if (!tiling_possible(image->vk.format))
+         return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
       assert(!force_linear_tile);
       ubwc_enabled = true;
       force_ubwc = true;
@@ -735,15 +738,24 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
       struct fdl_explicit_layout plane_layout;
 
       if (plane_layouts) {
-         /* only expect simple 2D images for now */
-         if (image->vk.mip_levels != 1 ||
-            image->vk.array_layers != 1 ||
-            image->vk.extent.depth != 1)
+         /* Reject mipmap and 3D images; fdl6_layout_image only accepts
+          * explicit pitch for single-mip 2D images.
+          */
+         if (image->vk.mip_levels != 1 || image->vk.extent.depth != 1)
             return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
 
-         plane_layout.offset = plane_layouts[i].offset;
-         plane_layout.pitch = plane_layouts[i].rowPitch;
-         /* note: use plane_layouts[0].arrayPitch to support array formats */
+         const VkSubresourceLayout &imported = plane_layouts[i];
+         if (imported.offset > UINT32_MAX || imported.rowPitch > UINT32_MAX ||
+             imported.rowPitch < uint64_t(util_format_get_stride(format, width0)) * image->vk.samples)
+            return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+         if (tile_mode == TILE6_LINEAR) {
+            const uint32_t rows = align(util_format_get_nblocksy(format, height0), 4);
+            if ((imported.offset & 63) || imported.rowPitch * rows > UINT32_MAX - imported.offset)
+               return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+         }
+
+         plane_layout.offset = imported.offset;
+         plane_layout.pitch = imported.rowPitch;
       }
 
       layout->tile_mode = tile_mode;
@@ -774,6 +786,17 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
          return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
       }
 
+      if (plane_layouts && layout->tile_mode == TILE6_LINEAR && image->vk.array_layers > 1) {
+         const uint64_t stride = plane_layouts[i].arrayPitch ?: layout->layer_size;
+         const uint32_t extra_layers = image->vk.array_layers - 1;
+         if (stride < layout->layer_size || (stride & 4095) || layout->size > UINT32_MAX ||
+             stride > (UINT32_MAX - layout->size) / extra_layers)
+            return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+
+         layout->layer_size = stride;
+         layout->size += stride * extra_layers;
+      }
+
       if (TU_DEBUG(LAYOUT))
          fdl_dump_layout(layout);
 
@@ -782,13 +805,14 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
        */
       if (!plane_layouts && i > 0) {
          uint32_t offset = ALIGN_POT(image->total_size, 4096);
-         for (int i = 0; i < image->vk.mip_levels; i++) {
-            layout->slices[i].offset += offset;
-            layout->ubwc_slices[i].offset += offset;
+         for (int j = 0; j < image->vk.mip_levels; j++) {
+            layout->slices[j].offset += offset;
+            layout->ubwc_slices[j].offset += offset;
          }
          layout->size += offset;
       }
 
+      /* fdl6_layout_image includes the explicit plane offset in layout->size. */
       image->total_size = MAX2(image->total_size, layout->size);
    }
 
@@ -939,10 +963,20 @@ tu_CreateImage(VkDevice _device,
       assert(mod_info || drm_explicit_info);
 
       if (mod_info) {
-         modifier = DRM_FORMAT_MOD_LINEAR;
+         modifier = DRM_FORMAT_MOD_INVALID;
          for (unsigned i = 0; i < mod_info->drmFormatModifierCount; i++) {
-            if (mod_info->pDrmFormatModifiers[i] == DRM_FORMAT_MOD_QCOM_COMPRESSED)
-               modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
+            uint64_t candidate = mod_info->pDrmFormatModifiers[i];
+            if (candidate == DRM_FORMAT_MOD_QCOM_COMPRESSED &&
+                tiling_possible(image->vk.format)) {
+               modifier = candidate;
+               break;
+            }
+            if (candidate == DRM_FORMAT_MOD_LINEAR)
+               modifier = candidate;
+         }
+         if (modifier == DRM_FORMAT_MOD_INVALID) {
+            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            goto fail;
          }
       } else {
          modifier = drm_explicit_info->drmFormatModifier;
